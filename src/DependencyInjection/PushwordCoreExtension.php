@@ -6,6 +6,7 @@ namespace Pushword\Core\DependencyInjection;
 
 use LogicException;
 use Override;
+use Pushword\Core\Cache\CompressedCacheMarshaller;
 use Pushword\Core\Entity\User;
 use Pushword\Core\Repository\DQL\JsonExtractFunction;
 use Pushword\Core\Repository\DQL\JsonNumberFunction;
@@ -74,6 +75,7 @@ final class PushwordCoreExtension extends ConfigurableExtension implements Prepe
         $this->registerDqlFunctions($container);
         $this->registerMediaCachePool($container);
         $this->registerMarkdownCachePool($container);
+        $this->registerDoctrineQueryCache($container);
     }
 
     private function registerMediaCachePool(ContainerBuilder $container): void
@@ -116,7 +118,7 @@ final class PushwordCoreExtension extends ConfigurableExtension implements Prepe
                 '',
                 self::MARKDOWN_CACHE_LIFETIME,
                 '%kernel.cache_dir%/../pushword-pools',
-                new Reference('cache.default_marshaller', ContainerInterface::IGNORE_ON_INVALID_REFERENCE),
+                new Reference(CompressedCacheMarshaller::class),
             ])
             ->addMethodCall('setLogger', [new Reference('logger', ContainerInterface::IGNORE_ON_INVALID_REFERENCE)])
             ->addTag('cache.pool', ['clearer' => 'cache.default_clearer', 'reset' => 'reset']);
@@ -130,6 +132,32 @@ final class PushwordCoreExtension extends ConfigurableExtension implements Prepe
                     ],
                 ],
             ],
+        ]);
+    }
+
+    private function registerDoctrineQueryCache(ContainerBuilder $container): void
+    {
+        if ($container->getParameter('kernel.debug')) {
+            return;
+        }
+
+        foreach ($container->getExtensionConfig('doctrine') as $config) {
+            $orm = \is_array($config) ? $config['orm'] ?? null : null;
+            if (\is_array($orm) && (\array_key_exists('query_cache_driver', $orm)
+                || isset($orm['entity_managers']) || isset($orm['entity_manager'])
+                || isset($orm['default_entity_manager']))) {
+                return;
+            }
+        }
+
+        // Doctrine's default query cache is request-local. Persist the compiled
+        // DQL plans across requests and let runtime-generated query shapes expire.
+        $pool = 'cache.pushword_doctrine_query';
+        $container->prependExtensionConfig('framework', [
+            'cache' => ['pools' => [$pool => ['adapter' => 'cache.adapter.filesystem', 'default_lifetime' => 86400]]],
+        ]);
+        $container->prependExtensionConfig('doctrine', [
+            'orm' => ['query_cache_driver' => ['type' => 'pool', 'pool' => $pool]],
         ]);
     }
 
