@@ -128,6 +128,7 @@ return static function (ContainerConfigurator $containerConfigurator): void {
         ->args([
             service('.inner'),
             '%kernel.cache_dir%/../pushword-pools/.maintenance/%kernel.environment%',
+            '%kernel.cache_dir%/../pushword-pools',
         ]);
 
     $services->set(MediaExtension::class)
@@ -138,8 +139,10 @@ return static function (ContainerConfigurator $containerConfigurator): void {
         ->public();
 
     // Spatie image optimizer chain (injected into ImageOptimizer so the optimize
-    // path can be exercised in tests with a controllable chain).
+    // path can be exercised in tests with a controllable chain). Lazy: building it
+    // looks up six binaries, and every request loading a media holds the service.
     $services->set(OptimizerChain::class)
+        ->lazy()
         ->factory(OptimizerChainFactory::create(...));
 
     $services->set(PushwordCoreBundle::class);
