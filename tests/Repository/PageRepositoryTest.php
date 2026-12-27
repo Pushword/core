@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Pushword\Core\Tests\Controller;
 
 use DateTime;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\PersistentCollection;
 use Iterator;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use Pushword\Admin\Controller\PageCheatSheetCrudController;
 use Pushword\Core\Entity\Page;
 use Pushword\Core\Repository\PageRepository;
@@ -545,6 +547,44 @@ final class PageRepositoryTest extends KernelTestCase
     }
 
     /**
+     * The hreflang links and the scan's link graph follow this order: left to the
+     * database, it changes with the query plan, and with it the bytes of a page.
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTranslationsKeepOneOrderHoweverTheyAreLoaded(bool $preloaded): void
+    {
+        self::bootKernel();
+        $em = self::getContainer()->get('doctrine.orm.default_entity_manager');
+        $pageRepo = $em->getRepository(Page::class);
+        $connection = $em->getConnection();
+        $isSqlite = $connection->getDatabasePlatform() instanceof SQLitePlatform;
+        if ($isSqlite) {
+            // SQLite reads by id anyway: this reverses whatever no ORDER BY asks for.
+            $connection->executeStatement('PRAGMA reverse_unordered_selects = ON');
+        }
+
+        try {
+            $homepage = $pageRepo->findOneBy(['slug' => 'homepage', 'host' => 'localhost.dev']);
+            self::assertInstanceOf(Page::class, $homepage);
+            if ($preloaded) {
+                $pageRepo->preloadTranslations([$homepage]);
+            }
+
+            $ids = array_values(array_map(static fn (Page $page): ?int => $page->id, $homepage->translations->toArray()));
+        } finally {
+            if ($isSqlite) {
+                $connection->executeStatement('PRAGMA reverse_unordered_selects = OFF');
+            }
+        }
+
+        $sorted = $ids;
+        sort($sorted);
+        self::assertGreaterThan(1, \count($ids));
+        self::assertSame($sorted, $ids);
+    }
+
+    /**
      * The preload reads the page side as its id only. On an uninitialized proxy
      * Doctrine would mark it initialized and hydrate it with that id alone, so a
      * later read of the reference would see an empty h1 and mainContent.
@@ -866,6 +906,53 @@ final class PageRepositoryTest extends KernelTestCase
 
         $pageRepository->pinLightCache();
         self::assertFalse($pageRepository->isHostLightWarmed('localhost.dev'));
+    }
+
+    public function testPublishedHostsByIdListsTheCorpusABatchWillLoad(): void
+    {
+        $pageRepository = $this->pageRepository();
+
+        foreach (['localhost.dev', ''] as $host) {
+            $expected = [];
+            foreach ($pageRepository->getPublishedPages($host, orderBy: ['id ASC']) as $page) {
+                $expected[(int) $page->id] = $page->host;
+            }
+
+            self::assertNotSame([], $expected);
+            self::assertSame($expected, $pageRepository->findPublishedHostsById($host));
+        }
+    }
+
+    public function testAReleasedLightCacheReadsTheCorpusAgain(): void
+    {
+        $pageRepository = $this->pageRepository();
+        $entityManager = self::getContainer()->get('doctrine.orm.default_entity_manager');
+        $pageRepository->pinLightCache();
+        $pageRepository->warmupSlugCacheLight('localhost.dev');
+        $pinned = $pageRepository->getPublishedCorpusState('localhost.dev');
+
+        $page = $pageRepository->create('localhost.dev');
+        $page->locale = 'en';
+        $page->slug = 'published-after-the-pin';
+        $page->h1 = 'Published after the pin';
+        $page->publishedAt = new DateTime('-1 hour');
+
+        $entityManager->persist($page);
+        $entityManager->flush();
+
+        try {
+            self::assertSame($pinned, $pageRepository->getPublishedCorpusState('localhost.dev'));
+
+            $pageRepository->releaseLightCache();
+            self::assertFalse($pageRepository->isHostLightWarmed('localhost.dev'));
+            self::assertSame($pinned['pages'] + 1, $pageRepository->getPublishedCorpusState('localhost.dev')['pages']);
+
+            $this->startCountingQueries($entityManager->getConnection());
+            self::assertSame(1, $this->countQueries(static fn (): array => $pageRepository->getPublishedCorpusState('localhost.dev')), 'nothing stays pinned');
+        } finally {
+            $entityManager->remove($page);
+            $entityManager->flush();
+        }
     }
 
     public function testAPinnedBuildFindsNeitherDraftsNorRedirections(): void
