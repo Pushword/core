@@ -9,6 +9,7 @@ use Psr\Log\NullLogger;
 use Pushword\Core\Component\EntityFilter\Filter\Markdown;
 use Pushword\Core\Content\ContentPipelineFactory;
 use Pushword\Core\Entity\Page;
+use Pushword\Core\Event\PushwordEvents;
 use Pushword\Core\Service\LinkProvider;
 use Pushword\Core\Service\Markdown\MarkdownParser;
 use Pushword\Core\Site\SiteConfig;
@@ -144,7 +145,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         self::assertSame([$php->transform($source)], $english);
         self::assertNotSame($french, $english);
         foreach (['fr', 'en'] as $locale) {
-            self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'a1l'.$locale.'|'.$source))->isHit());
+            self::assertTrue($pool->getItem('pw_mdn6.'.hash('xxh3', MarkdownCacheVersion::get().'a1l'.$locale.'|'.$source))->isHit());
         }
 
         $native->reset();
@@ -240,7 +241,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         self::getContainer()->get(SiteRegistry::class)->switchSite('localhost.dev');
 
         $sources = [
-            'namespaced class in list code' => '- **Events:** See `Pushword\\Core\\Event\\PushwordEvents`.',
+            'namespaced class in list code' => '- **Events:** See `'.PushwordEvents::class.'`.',
             'wrapped link label in list' => "- The [ELTS\n  price](/pricing) increased.",
             'separate code spans with braces' => 'A `collection` of `{name, type}` values.',
             'table with code braces' => "| Key | Value |\n|---|---|\n| `source` | `{host}/{slug}` |",
@@ -417,15 +418,15 @@ final class NativeMarkdownRendererTest extends KernelTestCase
 
         $declined = "| Key | Value |\n|---|---|\n| `source` | `{host}/{slug}` |";
         $declinedHash = hash('xxh3', MarkdownCacheVersion::get().'|'.$declined);
-        $oldItem = $pool->getItem('pw_mdn4.'.$declinedHash);
+        $oldItem = $pool->getItem('pw_mdn5.'.$declinedHash);
         $oldItem->set('OLD INCORRECT HTML');
 
         $pool->save($oldItem);
         self::assertSame([null], $parser->renderNativeMany([$declined]));
-        self::assertFalse($pool->getItem('pw_mdn5.'.$declinedHash)->isHit());
+        self::assertFalse($pool->getItem('pw_mdn6.'.$declinedHash)->isHit());
 
         $hash = hash('xxh3', MarkdownCacheVersion::get().'|'.$source);
-        $key = 'pw_mdn5.'.$hash;
+        $key = 'pw_mdn6.'.$hash;
         $item = $pool->getItem($key);
         self::assertTrue($item->isHit());
         self::assertSame($expected, $item->get());
@@ -504,7 +505,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         $native = new Markdown($nativeParser, $linkProvider);
 
         self::assertSame($php->apply($source, $page, $manager), $native->apply($source, $page, $manager));
-        self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'|A **bold** paragraph.'))->isHit());
+        self::assertTrue($pool->getItem('pw_mdn6.'.hash('xxh3', MarkdownCacheVersion::get().'|A **bold** paragraph.'))->isHit());
         $nativeParser->reset();
     }
 
@@ -526,7 +527,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         self::assertStringContainsString('<p class="note" id="more">Details.</p>', $native);
         self::assertStringContainsString('<p class="x a">Stacked.</p>', $native);
         self::assertStringContainsString('<code class="hl language-php">', $native);
-        self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'|{#more .note} Details.'))->isHit());
+        self::assertTrue($pool->getItem('pw_mdn6.'.hash('xxh3', MarkdownCacheVersion::get().'|{#more .note} Details.'))->isHit());
     }
 
     public function testFilterUsesPhpWhenWorkerIsUnavailable(): void
