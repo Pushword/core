@@ -22,6 +22,8 @@ struct RenderSettings<'a> {
     date_values: Option<&'a HashMap<String, String>>,
     supported_only: bool,
     compact_table: Cell<bool>,
+    /// Set when the output misses `{…}` attributes that PHP applies.
+    attributes_lost: Cell<bool>,
 }
 
 impl RenderSettings<'_> {
@@ -346,6 +348,7 @@ fn markdown_with_context(
         date_values,
         supported_only,
         compact_table: Cell::new(false),
+        attributes_lost: Cell::new(false),
     };
     let has_ampersand = source.contains('&');
     if supported_only
@@ -435,6 +438,9 @@ fn markdown_with_context(
         &settings,
     )
     .expect("writing HTML to a String cannot fail");
+    if supported_only && settings.attributes_lost.get() {
+        return None;
+    }
     if !supported_only
         && source
             .lines()
@@ -522,15 +528,8 @@ fn set_attribute(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
-fn add_classes(attrs: &mut Vec<(String, String)>, value: &str, preserve_invalid_classes: bool) {
-    let valid = value.split_whitespace().filter(|class| {
-        preserve_invalid_classes
-            || class
-                .strip_prefix('-')
-                .unwrap_or(class)
-                .starts_with(|first: char| first == '_' || first.is_ascii_alphabetic())
-    });
-    for class in valid {
+fn add_classes(attrs: &mut Vec<(String, String)>, value: &str) {
+    for class in value.split_whitespace() {
         if let Some((_, classes)) = attrs.iter_mut().find(|(key, _)| key == "class") {
             classes.push(' ');
             classes.push_str(class);
@@ -540,10 +539,7 @@ fn add_classes(attrs: &mut Vec<(String, String)>, value: &str, preserve_invalid_
     }
 }
 
-fn parse_link_attributes(
-    input: &str,
-    preserve_invalid_classes: bool,
-) -> Option<(Vec<(String, String)>, usize)> {
+fn parse_link_attributes(input: &str) -> Option<(Vec<(String, String)>, usize)> {
     if !input.starts_with('{') {
         return None;
     }
@@ -583,7 +579,7 @@ fn parse_link_attributes(
                 if !class.starts_with(|first: char| first == '_' || first.is_ascii_alphabetic()) {
                     return None;
                 }
-                add_classes(&mut attributes, name, preserve_invalid_classes);
+                add_classes(&mut attributes, name);
             } else {
                 set_attribute(&mut attributes, "id", name);
             }
@@ -616,7 +612,7 @@ fn parse_link_attributes(
         };
         parsed_attribute = true;
         if name.eq_ignore_ascii_case("class") {
-            add_classes(&mut attributes, value, preserve_invalid_classes);
+            add_classes(&mut attributes, value);
         } else if !name.to_ascii_lowercase().starts_with("on") {
             set_attribute(&mut attributes, name, value);
         }
@@ -629,11 +625,7 @@ fn without_link_destination(mut attributes: Vec<(String, String)>) -> Vec<(Strin
     attributes
 }
 
-fn link_attributes(
-    node: Node<'_>,
-    settings: &RenderSettings<'_>,
-    preserve_invalid_classes: bool,
-) -> Vec<(String, String)> {
+fn link_attributes(node: Node<'_>, settings: &RenderSettings<'_>) -> Vec<(String, String)> {
     let ast = node.data();
     let fallback = attributes(ast.attrs.as_deref());
     let source = settings.source_span(ast.sourcepos);
@@ -641,8 +633,7 @@ fn link_attributes(
     if let Some(source) = source
         && source.ends_with('}')
         && let Some(start) = source.rfind('{')
-        && let Some((attrs, consumed)) =
-            parse_link_attributes(&source[start..], preserve_invalid_classes)
+        && let Some((attrs, consumed)) = parse_link_attributes(&source[start..])
         && consumed == source.len() - start
     {
         return without_link_destination(attrs);
@@ -650,7 +641,7 @@ fn link_attributes(
     if let Some(next) = node.next_sibling() {
         let mut ast = next.data_mut();
         if let NodeValue::Text(text) = &mut ast.value
-            && let Some((attrs, consumed)) = parse_link_attributes(text, preserve_invalid_classes)
+            && let Some((attrs, consumed)) = parse_link_attributes(text)
         {
             *text = Cow::Owned(text[consumed..].to_owned());
             return without_link_destination(attrs);
@@ -711,6 +702,59 @@ fn takes_block_attributes(paragraph: Node<'_>) -> bool {
     })
 }
 
+/// Whether PHP writes a node's attributes where `render` does. PHP moves those of a block
+/// in a tight list item to the item, and those opening a loose item to its paragraph.
+fn writes_attributes(node: Node<'_>) -> bool {
+    let parent = node.parent();
+    match &node.data().value {
+        NodeValue::Link(_) | NodeValue::Code(_) => true,
+        NodeValue::Paragraph => takes_block_attributes(node),
+        NodeValue::Item(_) => parent
+            .is_some_and(|list| matches!(&list.data().value, NodeValue::List(list) if list.tight)),
+        NodeValue::CodeBlock(code) if !code.fenced => false,
+        NodeValue::Heading(_) | NodeValue::List(_) | NodeValue::CodeBlock(_) => !parent
+            .is_some_and(|parent| {
+                matches!(
+                    parent.data().value,
+                    NodeValue::Item(_) | NodeValue::TaskItem(_)
+                )
+            }),
+        _ => false,
+    }
+}
+
+/// The start of a `{…}` that PHP may read as attributes, even closed on another line.
+fn attributes_start_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?i)\{:?\s*(?:\.-?[_a-z]|#[^\s}]|[_:a-z][\w:.-]*\s*=)")
+            .expect("the attributes pattern is valid")
+    })
+}
+
+/// Whether a text node prints a `{…}` that PHP may apply: neither escaped nor written as an entity.
+fn prints_attributes(node: Node<'_>, text: &str, settings: &RenderSettings<'_>) -> bool {
+    let pattern = attributes_start_pattern();
+    if !text.contains('{') || !pattern.is_match(text) {
+        return false;
+    }
+    let position = node.data().sourcepos;
+    let (Some(before), Some(source)) = (
+        settings.line_before(position),
+        settings.source_span(position),
+    ) else {
+        return true;
+    };
+    pattern.find_iter(source).any(|marker| {
+        let before = if marker.start() == 0 {
+            before
+        } else {
+            &source[..marker.start()]
+        };
+        !before.ends_with('\\')
+    })
+}
+
 /// Split a leading `{.class} Text` marker into its attributes and the text that follows it.
 fn same_line_block_attributes(
     first: Node<'_>,
@@ -720,7 +764,7 @@ fn same_line_block_attributes(
     let NodeValue::Text(text) = &ast.value else {
         return None;
     };
-    let (attributes, consumed) = parse_link_attributes(text, false)?;
+    let (attributes, consumed) = parse_link_attributes(text)?;
     let following = &text[consumed..];
     if !following.starts_with([' ', '\t']) || !opens_with_literal_brace(first, settings) {
         return None;
@@ -773,7 +817,7 @@ fn apply_leading_block_attributes(paragraph: Node<'_>, settings: &RenderSettings
         let attributes = {
             let ast = first.data();
             match &ast.value {
-                NodeValue::Text(text) => parse_link_attributes(text, false)
+                NodeValue::Text(text) => parse_link_attributes(text)
                     .filter(|(_, consumed)| {
                         *consumed == text.len() && opens_with_literal_brace(first, settings)
                     })
@@ -804,11 +848,22 @@ fn apply_leading_block_attributes(paragraph: Node<'_>, settings: &RenderSettings
         if let Some(next) = paragraph.next_sibling()
             && next.data().sourcepos.start.line == marker_line + 1
         {
+            if next.data().attrs.is_some() {
+                // PHP keeps the block's own values over these.
+                settings.attributes_lost.set(true);
+            }
             apply_attributes(next, attributes);
         } else if let Some(previous) = paragraph.previous_sibling()
             && previous.data().sourcepos.end.line + 1 == marker_line
         {
             apply_attributes(previous, attributes);
+        } else if paragraph.previous_sibling().is_some()
+            || !paragraph
+                .parent()
+                .is_some_and(|parent| matches!(parent.data().value, NodeValue::Document))
+        {
+            // PHP may still find them a target: a list above the blank line, an empty item.
+            settings.attributes_lost.set(true);
         }
         paragraph.detach();
         return;
@@ -828,7 +883,7 @@ fn apply_trailing_block_attributes(paragraph: Node<'_>, settings: &RenderSetting
         if let NodeValue::Text(text) = &ast.value {
             text.rfind(" {").and_then(|start| {
                 let marker = &text[start + 1..];
-                parse_link_attributes(marker, false)
+                parse_link_attributes(marker)
                     .filter(|(_, consumed)| {
                         *consumed == marker.len() && ends_with_literal(last, marker, settings)
                     })
@@ -864,7 +919,7 @@ fn apply_list_item_attributes(root: Node<'_>, settings: &RenderSettings<'_>) {
             let ast = first.data();
             match &ast.value {
                 NodeValue::Text(text) if opens_with_literal_brace(first, settings) => {
-                    parse_link_attributes(text, false)
+                    parse_link_attributes(text)
                 }
                 _ => None,
             }
@@ -914,10 +969,7 @@ fn obfuscated_link_attributes(
     node: Node<'_>,
     settings: &RenderSettings<'_>,
 ) -> Vec<(String, String)> {
-    let preserve_invalid_classes = settings
-        .source_span(node.data().sourcepos)
-        .is_none_or(|source| !source.contains("](<"));
-    let mut attrs = link_attributes(node, settings, preserve_invalid_classes);
+    let mut attrs = link_attributes(node, settings);
     for name in ["class", "id"] {
         if let Some(index) = attrs.iter().position(|(key, _)| key == name) {
             let attribute = attrs.remove(index);
@@ -1223,8 +1275,19 @@ fn render(
     entering: bool,
 ) -> Result<ChildRendering, fmt::Error> {
     let ast = node.data();
+    if entering
+        && ast.attrs.as_ref().is_some_and(|attrs| {
+            // PHP writes `{open=true}` as a boolean attribute.
+            attrs.pairs.iter().any(|(_, value)| value == "true") || !writes_attributes(node)
+        })
+    {
+        context.user.attributes_lost.set(true);
+    }
     match &ast.value {
         NodeValue::Text(text) if entering => {
+            if prints_attributes(node, text, context.user) {
+                context.user.attributes_lost.set(true);
+            }
             let text = if text.ends_with('#')
                 && node
                     .next_sibling()
@@ -1272,7 +1335,7 @@ fn render(
                 return Ok(ChildRendering::HTML);
             }
             if entering {
-                let mut attrs = link_attributes(node, context.user, false);
+                let mut attrs = link_attributes(node, context.user);
                 if !link.title.is_empty() {
                     attrs.retain(|(key, _)| key != "title");
                 }
@@ -1324,14 +1387,12 @@ fn render(
                     context.write_char('"')?;
                 }
                 context.write_str("><code")?;
+                let mut attrs = attributes(ast.attrs.as_deref());
                 if let Some(language) = code.info.split_ascii_whitespace().next() {
-                    context.write_str(" class=\"")?;
-                    if !language.starts_with("language-") {
-                        context.write_str("language-")?;
-                    }
-                    context.escape(language)?;
-                    context.write_char('"')?;
+                    let name = language.strip_prefix("language-").unwrap_or(language);
+                    add_classes(&mut attrs, &format!("language-{name}"));
                 }
+                write_attributes(context, &attrs)?;
                 context.write_char('>')?;
                 context.escape(&code.literal)?;
                 context.write_str("</code></pre>\n")?;
@@ -1611,6 +1672,68 @@ mod tests {
             ("{#a} Text {#b}", "<p id=\"b\">Text</p>\n"),
             ("{.x}\n{.a} Text", "<p class=\"x a\">Text</p>\n"),
             ("{.x}\n{.a}\nText", "<p class=\"x a\">Text</p>\n"),
+        ] {
+            assert_eq!(
+                markdown_if_supported(source, ""),
+                Some(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn fenced_code_takes_the_adjacent_attributes() {
+        for (source, expected) in [
+            (
+                "```php\ncode\n```\n{#i .b title=\"a\"}",
+                "<pre class=\"hl\"><code class=\"b language-php\" title=\"a\" id=\"i\">code\n</code></pre>\n",
+            ),
+            (
+                "```language-js\ncode\n```\n{#i}",
+                "<pre class=\"hl\"><code id=\"i\" class=\"language-js\">code\n</code></pre>\n",
+            ),
+            (
+                "```\ncode\n```\n{.b}",
+                "<pre class=\"hl\"><code class=\"b\">code\n</code></pre>\n",
+            ),
+        ] {
+            assert_eq!(
+                markdown_if_supported(source, "hl"),
+                Some(expected.into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn attributes_that_would_be_lost_or_printed_are_declined() {
+        for source in [
+            "Text{.a}",
+            "Text {.a} here",
+            "Text \\{.a} and {.b} here",
+            "Text\n{.a}",
+            "{.a}\n> Quote",
+            "{.a}\n| A |\n|---|\n| 1 |",
+            "{#a}\n## Title {#b}",
+            "- One {.a}",
+            "- {.a} One\n\n- Two",
+            "- One\n\n{.a}",
+            "    code\n{.a}",
+            "{hidden=true}\nText",
+        ] {
+            assert_eq!(markdown_if_supported(source, ""), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn braces_that_php_also_prints_or_applies_are_not_declined() {
+        for (source, expected) in [
+            ("Text \\{.a}", "<p>Text {.a}</p>\n"),
+            ("Text\n\\{.a}", "<p>Text\n{.a}</p>\n"),
+            ("A {brace} and {}", "<p>A {brace} and {}</p>\n"),
+            ("## Title {.a}", "<h2 class=\"a\">Title</h2>\n"),
+            ("{.a}\n- One", "<ul class=\"a\">\n<li>One</li>\n</ul>\n"),
+            ("`x`{.a}", "<p><code class=\"a\">x</code></p>\n"),
         ] {
             assert_eq!(
                 markdown_if_supported(source, ""),

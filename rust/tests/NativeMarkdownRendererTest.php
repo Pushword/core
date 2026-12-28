@@ -144,7 +144,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         self::assertSame([$php->transform($source)], $english);
         self::assertNotSame($french, $english);
         foreach (['fr', 'en'] as $locale) {
-            self::assertTrue($pool->getItem('pw_mdn4.'.hash('xxh3', MarkdownCacheVersion::get().'a1l'.$locale.'|'.$source))->isHit());
+            self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'a1l'.$locale.'|'.$source))->isHit());
         }
 
         $native->reset();
@@ -285,7 +285,13 @@ final class NativeMarkdownRendererTest extends KernelTestCase
             'obfuscated angle link with attributes' => '#[Stay](<https://example.com/form?start=2025—05—01&room=Dorm(s)>){target="\_blank" class="0"}',
             'bold line ending with a multi-attribute link' => '**- Website: [example.com](http://www.example.com/){rel="encrypt" target="\_blank" class="0"}**',
             'link attributes inside parentheses in a list' => '- Address ([map](https://maps.example.com/x){rel="encrypt" class="0"})',
-            'class zero is dropped' => '[week-end](/week-end){class="0"}',
+            'class zero is kept' => '[week-end](/week-end){class="0"}',
+            'class zero among other classes' => '[week-end](/week-end){.a class="0 b"}',
+            'class starting with a digit' => '[week-end](/week-end){class="1abc"}',
+            'class starting with an accent' => '[week-end](/week-end){class="é"}',
+            'obfuscated link with classes starting outside letters' => '#[Farm](https://example.com/){class="0 1abc é"}',
+            'class zero on the line before a heading' => "{class=\"0\"}\n## Week-end",
+            'class zero on the same line as its paragraph' => '{class="0"} Un week-end.',
             'empty link followed by attributes' => '[](/trail){class="0"}The trail is open.',
             'event handler is dropped' => '[link](/docs){OnClick="bad" data-safe="yes"}',
             'link destination takes precedence over href' => '[link](/docs){href="wrong" id="ok"}',
@@ -308,6 +314,55 @@ final class NativeMarkdownRendererTest extends KernelTestCase
             self::assertSame($php->transform($sources[$name]), $results[$index], $name);
         }
 
+        $native->reset();
+    }
+
+    public function testBlockAttributesMatchPhpOrDecline(): void
+    {
+        self::bootKernel();
+        $sites = self::getContainer()->get(SiteRegistry::class);
+        $sites->switchSite('localhost.dev');
+
+        $rendered = [
+            'under a fence' => "```php\ncode\n```\n{.b}",
+            'under a fence without a language' => "```\ncode\n```\n{class=\"b c\"}",
+            'under a tilde fence' => "~~~language-js\ncode\n~~~\n{.b}",
+            'under a fence, before a paragraph' => "```\ncode\n```\n{.b}\n\nText",
+            'between a fence and its paragraph' => "```\ncode\n```\n{.b}\nText",
+            'above a paragraph' => "{class=\"b\"}\nText",
+            'above a list' => "{class=\"b\"}\n- One\n- Two",
+            'opening a list item' => "- {class=\"b\"} One\n- Two",
+            'braces that are not attributes' => 'A {brace}, {} and {# note #}.',
+        ];
+        $declined = [
+            'above a fence' => "{.b}\n```php\ncode\n```",
+            'above and under a fence' => "{.b}\n```php\ncode\n```\n{.c}",
+            'above a table' => "{.b}\n| A | B |\n|---|---|\n| 1 | 2 |",
+            'above a quote' => "{.b}\n> Quote",
+            'above a heading with its own id' => "{#a}\n## Title {#b}",
+            'glued to a word' => 'Text{.b}',
+            'inside a line' => 'Text {.b} here.',
+            'under a paragraph' => "Text\n{.b}",
+            'under a list, after a blank line' => "- One\n\n{.b}",
+            'ending a list item' => '- One {.b}',
+            'opening a loose list item' => "- {.b} One\n\n- Two",
+            'alone in a list item' => '- {.b}',
+            'opening a task' => '- [ ] {.b} One',
+            'under a fence in a list item' => "1. One\n   ```\n   code\n   ```\n   {.b}",
+            'under indented code' => "    code\n{.b}",
+            'two lines under a fence' => "```\ncode\n```\n{.b}\n{.c}",
+            'boolean' => "{hidden=true}\nText",
+            'with a colon' => "{:.b}\nText",
+            'closed on the next line' => "Text {.b\n#c}",
+        ];
+        $native = $this->parser(self::BINARY);
+        $php = $this->parser();
+
+        self::assertSame(array_map($php->transform(...), array_values($rendered)), $native->renderNativeMany(array_values($rendered)));
+        self::assertSame(
+            array_fill_keys(array_keys($declined), null),
+            array_combine(array_keys($declined), $native->renderNativeMany(array_values($declined))),
+        );
         $native->reset();
     }
 
@@ -362,15 +417,15 @@ final class NativeMarkdownRendererTest extends KernelTestCase
 
         $declined = "| Key | Value |\n|---|---|\n| `source` | `{host}/{slug}` |";
         $declinedHash = hash('xxh3', MarkdownCacheVersion::get().'|'.$declined);
-        $oldItem = $pool->getItem('pw_mdn3.'.$declinedHash);
+        $oldItem = $pool->getItem('pw_mdn4.'.$declinedHash);
         $oldItem->set('OLD INCORRECT HTML');
 
         $pool->save($oldItem);
         self::assertSame([null], $parser->renderNativeMany([$declined]));
-        self::assertFalse($pool->getItem('pw_mdn4.'.$declinedHash)->isHit());
+        self::assertFalse($pool->getItem('pw_mdn5.'.$declinedHash)->isHit());
 
         $hash = hash('xxh3', MarkdownCacheVersion::get().'|'.$source);
-        $key = 'pw_mdn4.'.$hash;
+        $key = 'pw_mdn5.'.$hash;
         $item = $pool->getItem($key);
         self::assertTrue($item->isHit());
         self::assertSame($expected, $item->get());
@@ -449,7 +504,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         $native = new Markdown($nativeParser, $linkProvider);
 
         self::assertSame($php->apply($source, $page, $manager), $native->apply($source, $page, $manager));
-        self::assertTrue($pool->getItem('pw_mdn4.'.hash('xxh3', MarkdownCacheVersion::get().'|A **bold** paragraph.'))->isHit());
+        self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'|A **bold** paragraph.'))->isHit());
         $nativeParser->reset();
     }
 
@@ -462,7 +517,7 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         $page->host = 'localhost.dev';
 
         $manager = $container->get(ContentPipelineFactory::class)->getLegacyManager($page);
-        $source = "{#more .note} Details.\n\n{#café} Café.\n\n{.x}\n{.a} Stacked.\n\n{.a} Ordered {.b}\n\n> {.a} Quoted\n\n\\{.a} Escaped\n\n{.1abc} Literal";
+        $source = "{#more .note} Details.\n\n{#café} Café.\n\n{.x}\n{.a} Stacked.\n\n{.a} Ordered {.b}\n\n> {.a} Quoted\n\n\\{.a} Escaped\n\n{.1abc} Literal\n\n```php\ncode\n```\n{.hl}";
         $pool = new ArrayAdapter();
         $native = new Markdown($this->parser(self::BINARY, $pool), $container->get(LinkProvider::class))->apply($source, $page, $manager);
 
@@ -470,7 +525,8 @@ final class NativeMarkdownRendererTest extends KernelTestCase
         self::assertIsString($native);
         self::assertStringContainsString('<p class="note" id="more">Details.</p>', $native);
         self::assertStringContainsString('<p class="x a">Stacked.</p>', $native);
-        self::assertTrue($pool->getItem('pw_mdn4.'.hash('xxh3', MarkdownCacheVersion::get().'|{#more .note} Details.'))->isHit());
+        self::assertStringContainsString('<code class="hl language-php">', $native);
+        self::assertTrue($pool->getItem('pw_mdn5.'.hash('xxh3', MarkdownCacheVersion::get().'|{#more .note} Details.'))->isHit());
     }
 
     public function testFilterUsesPhpWhenWorkerIsUnavailable(): void
